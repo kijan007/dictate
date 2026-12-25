@@ -1,0 +1,16 @@
+# Python packages for Dictate; install.sh and install.ps1 read this file.
+# Core: GUI, audio capture, hotkey listener + typing, HTTP client, arrays.
+PyQt6
+sounddevice
+pynput
+requests
+numpy
+# Local offline STT: sherpa-onnx runs Parakeet on the CPU, huggingface_hub
+# downloads the model (and the Gemma GGUF for "written text") on demand.
+sherpa-onnx
+soundfile
+huggingface_hub
+# Linux/Wayland hotkeys read /dev/input directly. There is no wheel; the
+# package is built from source against the kernel headers, which is why
+# install.sh brings a C compiler (build-essential / base-devel).
+evdev; sys_platform == "linux"

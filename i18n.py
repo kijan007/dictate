@@ -73,6 +73,11 @@ DE = {
         "Anzahl der CPU-Threads für sherpa-onnx. 4 ist der beste Kompromiss aus\n"
         "Latenz und Auslastung; mehr bringt wenig. Eine Änderung baut den Erkenner neu auf.",
     "CPU threads:": "CPU-Threads:",
+    "Load the local model at start": "Lokales Modell beim Start laden",
+    "Off: the ~700 MB model loads only on the first dictation.\n"
+    "On: the first dictation is faster, but the model stays in memory.":
+        "Aus: Das ~700 MB Modell lädt erst bei der ersten Diktat.\n"
+        "An: Die erste Diktat ist schneller, aber das Modell bleibt im Speicher.",
     "Recording starts immediately on press; release sends for transcription.\n"
     "If you release before this duration, the recording is discarded. 0 =\n"
     "always send. Recommended ~2.0s when bound to Ctrl/Alt/Shift so brief\n"

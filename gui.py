@@ -1079,6 +1079,13 @@ QPushButton#addEntry:focus {{ border: 2px solid {theme.TEXT}; padding: 4px 11px 
             "this system; more brings little. Changing this rebuilds the recognizer."
         ))
         f.addRow(tr("CPU threads:"), self.local_threads_box)
+        self.preload_local_box = QCheckBox(tr("Load the local model at start"))
+        self.preload_local_box.setChecked(bool(cfg.get("preload_local", True)))
+        self.preload_local_box.setToolTip(tr(
+            "Off: the ~700 MB model loads only on the first dictation.\n"
+            "On: the first dictation is faster, but the model stays in memory."
+        ))
+        f.addRow(self.preload_local_box)
 
         self._section(f, tr("Written text"))
         self.pl_timeout_box = QDoubleSpinBox()
@@ -3120,6 +3127,7 @@ QPushButton#addEntry:focus {{ border: 2px solid {theme.TEXT}; padding: 4px 11px 
             "threshold":             float(self.threshold_box.value()),
             "vocabulary":            self.vocab_edit.toPlainText().strip(),
             "local_stt_num_threads": int(self.local_threads_box.value()),
+            "preload_local": self.preload_local_box.isChecked(),
             "server_url":            self.server_url_edit.text().strip() or core.DEFAULT_CONFIG["server_url"],
             "server_token":          self._keys.get("dictate_server", ""),
             "trail_page_spots":      self.trail_page_spots.isChecked(),
@@ -3132,13 +3140,14 @@ QPushButton#addEntry:focus {{ border: 2px solid {theme.TEXT}; padding: 4px 11px 
         }
 
 
-def make_tray_icon():
+def make_tray_icon(state=None):
     """The same mark as on the desktop and in the start menu, so Brepper is
     found at once among the tray icons. macOS keeps the plain microphone:
-    its menu bar draws every icon in one colour."""
+    its menu bar draws every icon in one colour. With a state, the tray icon
+    carries the status dot, so the state is visible while the window is away."""
     if sys.platform == "darwin":
         return make_mic_icon()
-    return make_app_icon()
+    return make_app_icon(state)
 
 
 def make_paused_icon():
@@ -3192,10 +3201,19 @@ def _paint_mic(p, color):
 
 APP_ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
+# The status dot sits on the ink rounded square, so it needs bright colours
+# that read on both light and dark panels.
+STATUS_DOT_COLORS = {
+    "recording":    "#ff5252",
+    "transcribing": "#ffca28",
+    "error":        "#ff1744",
+}
 
-def _app_icon_pixmap(size):
+
+def _app_icon_pixmap(size, state=None):
     """The application icon: the Brepper Dictate mark, a signal-green disc with
-    four voice bars on an ink rounded square (the same mark as the phone app)."""
+    four voice bars on an ink rounded square (the same mark as the phone app).
+    With a state, a coloured dot in the corner shows it in the tray/taskbar."""
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -3209,14 +3227,25 @@ def _app_icon_pixmap(size):
     p.setBrush(QColor(theme.INK))
     for x, top, height in ((19, 27, 10), (26, 20, 24), (33, 24, 16), (40, 28, 8)):
         p.drawRoundedRect(x, top, 5, height, 2.5, 2.5)
+    if state in STATUS_DOT_COLORS:
+        r = 17.0
+        p.setBrush(QColor(STATUS_DOT_COLORS[state]))
+        p.drawEllipse(QRectF(64 - r, 64 - r, r, r))
     p.end()
     return pix
 
 
-def make_app_icon():
+_app_icon_cache = {}      # (size, state) -> QIcon, so a status change does not redraw 7 pixmaps
+
+
+def make_app_icon(state=None):
+    key = state
+    if key in _app_icon_cache:
+        return _app_icon_cache[key]
     icon = QIcon()
     for size in APP_ICON_SIZES:
-        icon.addPixmap(_app_icon_pixmap(size))
+        icon.addPixmap(_app_icon_pixmap(size, state))
+    _app_icon_cache[key] = icon
     return icon
 
 
@@ -4242,7 +4271,10 @@ class MainWindow(QMainWindow):
 
     def _preload_local_if_needed(self):
         """Kick off the parakeet recognizer load in the background so the first
-        real dictation isn't slowed by the ~0.8s model load + warmup."""
+        real dictation isn't slowed by the ~0.8s model load + warmup.
+        Off with "preload_local": the model then loads on the first dictation."""
+        if not self.cfg.get("preload_local", True):
+            return
         provider = self.cfg.get("provider")
         pdef = core.PROVIDERS.get(provider, {})
         if not pdef.get("is_local"):
@@ -8054,6 +8086,14 @@ class MainWindow(QMainWindow):
         )
         if self.tray:
             self.tray.setToolTip(f"{core.APP_NAME} — {msg}")
+            # The status dot in the tray icon, so the state is visible while
+            # the window is hidden. A pause keeps its own icon.
+            if not getattr(self, "paused", False):
+                self.tray.setIcon(make_tray_icon(state if state in STATUS_DOT_COLORS else None))
+        # The window icon and title carry the state too, for the taskbar.
+        dot = state if state in STATUS_DOT_COLORS else None
+        self.setWindowIcon(make_app_icon(dot))
+        self.setWindowTitle(f"{core.APP_NAME} — {msg}")
 
     def on_tray(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:

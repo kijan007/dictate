@@ -23,6 +23,28 @@ def test_apply_replacements_whole_words_any_case_longest_first():
     assert core.apply_replacements(text, repl) == "Wir nutzen PostgreSQL und Parakeet, aber nicht Postgresql."
 
 
+def test_strip_hallucinated_leading_removes_ich_before_imperatives():
+    """The Parakeet model sometimes prepends 'Ich' to imperatives.
+    This function removes it when the next word is a known imperative verb."""
+    # Should strip: known imperative verbs
+    assert core._strip_hallucinated_leading("Ich prüfe, dass das funktioniert") == "Prüfe, dass das funktioniert"
+    assert core._strip_hallucinated_leading("Ich öffne mal den Gerätemanager") == "Öffne mal den Gerätemanager"
+    assert core._strip_hallucinated_leading("Ich prüfe") == "Prüfe"
+    
+    # Should NOT strip: non-imperative verbs
+    assert core._strip_hallucinated_leading("Ich habe das gemacht") == "Ich habe das gemacht"
+    assert core._strip_hallucinated_leading("Ich bin müde") == "Ich bin müde"
+    assert core._strip_hallucinated_leading("Ich will das nicht") == "Ich will das nicht"
+    assert core._strip_hallucinated_leading("Ich weiß es nicht") == "Ich weiß es nicht"
+    
+    # Edge cases
+    assert core._strip_hallucinated_leading("") == ""
+    assert core._strip_hallucinated_leading("Ich") == "Ich"
+    assert core._strip_hallucinated_leading("Ich, prüfe") == "Ich, prüfe"  # comma
+    assert core._strip_hallucinated_leading("ich prüfe") == "Prüfe"  # lowercase
+    assert core._strip_hallucinated_leading("ICH prüfe") == "Prüfe"  # uppercase
+
+
 def test_whisper_prompt_is_unique_and_bounded():
     assert core.whisper_prompt(["a", "b", "a"]) == "a, b"
     long = ["x" * 100] * 20

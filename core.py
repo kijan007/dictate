@@ -1374,6 +1374,38 @@ def apply_replacements(text, repl):
     return text
 
 
+_IMPERATIVE_VERBS = {
+    "öffne", "suche", "zeige", "mache", "schließe", "starte", "nehme",
+    "kopiere", "speichere", "lösche", "schreibe", "schicke",
+    "prüfe", "überprüfe", "kontrolliere", "ändere", "aktualisiere",
+    "gebe", "finde", "markiere", "wähle", "klicke", "tippe",
+    "gehe", "komme", "bleibe", "warte", "höre", "sieh", "gib", "nimm",
+    "lese", "drucke", "stelle", "ordne", "merk", "hol", "scroll",
+    "sag", "übersetz", "vergrößer", "verkleiner", "antworte",
+}
+
+
+def _strip_hallucinated_leading(text):
+    """The Parakeet model sometimes prepends 'Ich' to imperatives
+    ('Prüfe ...' becomes 'Ich prüfe ...'), reversing the meaning.
+    Remove it when the text reads as a short command."""
+    if not text:
+        return text
+    parts = text.split(" ", 1)
+    if len(parts) < 2:
+        return text
+    first, rest = parts
+    if first.lower() != "ich":
+        return text
+    next_word = rest.split(" ", 1)[0].lower().rstrip(",;:.!?")
+    if next_word not in _IMPERATIVE_VERBS:
+        return text
+    if len(text.split()) > 20:
+        return text
+    # Capitalize the first word of the remaining text
+    return rest[0].upper() + rest[1:]
+
+
 LONG_DICTATION_S = 20   # the same limit as server.pool.PARALLEL_FROM_S
 
 
@@ -1389,7 +1421,7 @@ def start_live_take(cfg, read, on_text):
     local_stt.select(cfg.get("model") or p["default_model"])
     rec = local_stt.get_recognizer(int(cfg.get("local_stt_num_threads", local_stt.DEFAULT_THREADS)))
     _, repl = parse_vocabulary(cfg.get("vocabulary"))
-    return local_stt.LiveTake(read, rec, lambda text: on_text(apply_replacements(text, repl)))
+    return local_stt.LiveTake(read, rec, lambda text: on_text(_strip_hallucinated_leading(apply_replacements(text, repl))))
 
 
 def heard_elsewhere(cfg) -> bool:
@@ -1437,7 +1469,7 @@ def transcribe(audio, cfg, app="", mode="", may_keep=True, live=None, spot=False
         elif text is None:
             rec = local_stt.get_recognizer(num_threads=threads)
             text = rec.transcribe(audio, hints=tuple(dict.fromkeys([*terms, *hints]))) if hints else rec.transcribe(audio)
-        return apply_replacements(text, repl)
+        return _strip_hallucinated_leading(apply_replacements(text, repl))
     # HTTP providers
     if p.get("trail") and cfg.get("trail_own_models"):
         raise Refused(tr("Brepper Online is switched off by \"Only my own models\" (Settings > General > Trail). "
@@ -1495,7 +1527,7 @@ def transcribe(audio, cfg, app="", mode="", may_keep=True, live=None, spot=False
         # The server kept these words as a draft (verified "% gesprochen"):
         # the Spot made of them posts with its id (spot_window.py).
         _trail_draft.value = {"id": r.headers["X-Trail-Draft"], "text": text}
-    return apply_replacements(text, repl)
+    return _strip_hallucinated_leading(apply_replacements(text, repl))
 
 
 def _trail_says(r) -> tuple[str, str]:

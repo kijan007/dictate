@@ -389,8 +389,12 @@ def with_end_of(text: str, heard_again: str) -> str:
 
 # The encoder fails outright on more than 400 s of audio ("Attempting to
 # broadcast an axis ...") and its memory grows quadratically before that
-# (180 s ≈ 3.5 GB), so long dictations are decoded in pieces.
-MAX_CHUNK_S = 90
+# (180 s ≈ 3.5 GB), so long dictations are decoded in pieces. The size of a
+# piece is the memory dial: the ONNX Runtime arena keeps the high-water mark
+# of the largest piece it decoded, so a 90 s piece holds ~0.9 GB resident for
+# the rest of the run. 45 s keeps that near 0.2 GB, and the pieces still hold
+# whole sentences (they are cut at a pause, not at a fixed point).
+MAX_CHUNK_S = 45
 RETRY_CHUNK_S = 20  # piece length for the second pass over a piece that came back empty
 _SEARCH_S = 15      # look for a pause in the last part of each piece
 _WIN_S = 0.4

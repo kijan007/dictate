@@ -42,6 +42,10 @@ from i18n import tr
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
+# A take is capped so a stuck hotkey cannot grow the buffer without bound.
+# 16 kHz int16 mono is ~192 kB per second; 15 minutes is ~170 MB at worst.
+MAX_TAKE_S = 15 * 60
+MAX_TAKE_FRAMES = MAX_TAKE_S * SAMPLE_RATE
 
 PROVIDERS = {
     "groq": {
@@ -279,6 +283,7 @@ DEFAULT_CONFIG = {
     "disable_capslock":      True,  # hotkey Caps Lock: switch the Caps Lock function off in the desktop
     "capslock_managed":      False, # True once Dictate itself switched it off (so it may undo that)
     "local_stt_num_threads": 4,    # sherpa-onnx CPU thread count for parakeet_local
+    "preload_local": True,         # load the local model at start (~700 MB resident)
     "ui_language":           "auto",   # auto (system) | en | de
     # Names and terms, one per line. Cloud providers get them as the Whisper
     # prompt, the polish model as its word list; "Wrong -> Right" lines are
@@ -816,6 +821,97 @@ def _paste(text, app):
     raise PasteUnavailable("no clipboard paste on this platform")
 
 
+# Swiss German (XKB "ch") on top of evdev keycodes, taken from
+# /usr/share/X11/xkb/symbols/ch. ydotool injects *physical key positions* as
+# on a US keyboard; the compositor applies the active layout. So "y" must be
+# sent as KEY_Z (44) and "z" as KEY_Y (21). Value: (keycode, mods, dead) with
+# mods "" / "S" (Shift) / "A" (AltGr) / "C" (CapsLock toggle); dead=True means a dead key that needs a
+# following Space to yield the bare accent character.
+_CH_KEYS = {}
+_US_LETTER_CODES = dict(zip("abcdefghijklmnopqrstuvwxyz", [
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+    49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 44, 21]))
+for _c, _k in _US_LETTER_CODES.items():
+    _CH_KEYS[_c] = (_k, "", False)
+    _CH_KEYS[_c.upper()] = (_k, "S", False)
+_CH_KEYS.update({
+    "§": (41, "", False), "°": (41, "S", False),
+    "1": (2, "", False), "+": (2, "S", False),
+    "2": (3, "", False), '"': (3, "S", False), "@": (3, "A", False),
+    "3": (4, "", False), "*": (4, "S", False), "#": (4, "A", False),
+    "4": (5, "", False), "ç": (5, "S", False),
+    "5": (6, "", False), "%": (6, "S", False),
+    "6": (7, "", False), "&": (7, "S", False), "¬": (7, "A", False),
+    "7": (8, "", False), "/": (8, "S", False), "|": (8, "A", False),
+    "8": (9, "", False), "(": (9, "S", False), "¢": (9, "A", False),
+    "9": (10, "", False), ")": (10, "S", False),
+    "0": (11, "", False), "=": (11, "S", False),
+    "'": (12, "", False), "?": (12, "S", False), "´": (12, "A", True),
+    "^": (13, "", True), "`": (13, "S", True), "~": (13, "A", True),
+    "ü": (26, "", False), "è": (26, "S", False), "[": (26, "A", False),
+    "¨": (27, "", True), "!": (27, "S", False), "]": (27, "A", False),
+    "ö": (39, "", False), "é": (39, "S", False),
+    "ä": (40, "", False), "à": (40, "S", False), "{": (40, "A", False),
+    "$": (43, "", False), "£": (43, "S", False), "}": (43, "A", False),
+    "<": (86, "", False), ">": (86, "S", False), "\\": (86, "A", False),
+    ",": (51, "", False), ";": (51, "S", False),
+    ".": (52, "", False), ":": (52, "S", False),
+    "-": (53, "", False), "_": (53, "S", False),
+    " ": (57, "", False), "\n": (28, "", False), "\t": (15, "", False),
+    "€": (18, "A", False),
+    # Capital umlauts: no direct key on Swiss German; CapsLock turns ü/ö/ä into Ü/Ö/Ä.
+    "Ü": (26, "C", False), "Ö": (39, "C", False), "Ä": (40, "C", False),
+})
+_MOD_CODES = {"S": 42, "A": 100}  # KEY_LEFTSHIFT, KEY_RIGHTALT
+_KEY_SPACE = 57
+_gnome_layout_cache = None      # the active layout, once asked
+
+
+def _ch_key_args(text):
+    """ydotool key arguments ("code:state") that type `text` on a Swiss German
+    layout. Characters without a key position are skipped with a warning."""
+    args = []
+    text = text.replace("ß", "ss")  # Swiss German has no ß key; "ss" is the Swiss spelling
+    for ch in text:
+        if ch == "\r":
+            continue
+        entry = _CH_KEYS.get(ch)
+        if entry is None:
+            log.warning("no Swiss German key for %r — skipped", ch)
+            continue
+        code, mods, dead = entry
+        if mods == "C":
+            args += ["58:1", "58:0", f"{code}:1", f"{code}:0", "58:1", "58:0"]
+            continue
+        mod_code = _MOD_CODES.get(mods)
+        if mod_code:
+            args.append(f"{mod_code}:1")
+        args += [f"{code}:1", f"{code}:0"]
+        if mod_code:
+            args.append(f"{mod_code}:0")
+        if dead:
+            args += [f"{_KEY_SPACE}:1", f"{_KEY_SPACE}:0"]
+    return args
+
+
+def _gnome_active_layout():
+    """XKB layout name of GNOME's *active* input source (e.g. 'de', 'ch'), or ''."""
+    global _gnome_layout_cache
+    if _gnome_layout_cache is None:
+        try:
+            def get(key):
+                return subprocess.run(
+                    ["gsettings", "get", "org.gnome.desktop.input-sources", key],
+                    capture_output=True, text=True, timeout=2,
+                ).stdout
+            sources = re.findall(r"\('xkb', '([^']+)'\)", get("sources"))
+            idx = int(get("current").split()[-1])  # "uint32 0" -> 0
+            _gnome_layout_cache = sources[idx].split("+")[0] if idx < len(sources) else ""
+        except (FileNotFoundError, subprocess.TimeoutExpired, IndexError, ValueError):
+            _gnome_layout_cache = ""
+    return _gnome_layout_cache
+
+
 def _type_keys(text):
     """One key press per character. True when the tool reported success."""
     if IS_WINDOWS or IS_MACOS:
@@ -840,11 +936,15 @@ def _type_keys(text):
     # keys, so on any other layout umlauts vanish and y/z swap (told once).
     on_x11 = os.environ.get("XDG_SESSION_TYPE") == "x11"
     tools = ["xdotool", "ydotool"] if on_x11 else ["wtype", "dotool", "ydotool", "xdotool"]
+    # ydotool injects physical key positions (US-QWERTY). On a Swiss German
+    # layout those codes are wrong, so the Swiss key positions go instead.
+    ch_args = _ch_key_args(text) if not on_x11 and _gnome_active_layout() == "ch" else None
     commands = {
         "xdotool": ["xdotool", "type", "--delay", "0", "--", text],
         "wtype":   ["wtype", "--", text],
         "dotool":  ["dotool"],
-        "ydotool": ["ydotool", "type", "--key-delay", "0", "--", text],
+        "ydotool": (["ydotool", "key", *ch_args] if ch_args is not None
+                    else ["ydotool", "type", "--key-delay", "0", "--", text]),
     }
     for tool in tools:
         extra = {"input": dotool_commands(text), "text": True, "env": _dotool_env()} if tool == "dotool" else {}
@@ -863,7 +963,7 @@ def _type_keys(text):
             log.error("%s exited with %s — text not typed", tool, r.returncode)
             notify(tr("Typing failed ({tool} exit {code})", tool=tool, code=r.returncode), urgency="critical", timeout_ms=5000)
             return False
-        if tool == "ydotool" and not on_x11:
+        if tool == "ydotool" and not on_x11 and ch_args is None:
             _tell_us_keys_once()
         return True
     log.error("no typing tool found (xdotool, wtype, dotool, ydotool) — text not typed")
@@ -1077,10 +1177,20 @@ class Recorder:
     def _open(self):
         frames, began = [], time.monotonic()
         self.opened_ms = None
+        self.overflow = False
+        taken = [0]   # frames captured so far, the callback's blocksize varies
 
         def callback(indata, n, time_info, status):
             if not frames:
                 self.opened_ms = max(0, int((time.monotonic() - began - n / SAMPLE_RATE) * 1000))
+            # A take that never ends (a stuck hotkey, a forgotten window) would
+            # grow without bound: 16 kHz int16 mono is ~192 kB per second.
+            if taken[0] + n > MAX_TAKE_FRAMES:
+                if not self.overflow:
+                    self.overflow = True
+                    log.warning("recording passed %d s, the rest is dropped", MAX_TAKE_S)
+                return
+            taken[0] += n
             frames.append(indata.copy())
 
         stream = sd.InputStream(

@@ -1,0 +1,194 @@
+# Builds the installers and, for a v* tag, attaches them to a GitHub release.
+#   Windows: Dictate-Setup-<version>.exe  (Inno Setup, per user, no admin)
+#   Linux:   dictate_<version>_amd64.deb and Dictate-<version>-x86_64.AppImage (built on Ubuntu 22.04)
+#   macOS:   not built for now: there is no Mac to test it on (packaging/macos
+#            stays; bring the job back from git history once there is one)
+# Every build runs `--selftest` (bundle complete, Parakeet model downloaded,
+# test sentence recognized). Manual runs build the artifacts without a release.
+# The feed job writes the update feed (latest.json, SHA256SUMS, SHA256SUMS.sig,
+# see docs/updates.md) for the Windows, .deb and AppImage builds, signed with
+# the UPDATE_SIGNING_KEY secret; the release carries it next to the installers.
+# The artifacts only carry the builds to the release job of the same run: they
+# are kept 3 days. Kept 90 days (the default) they filled the storage quota
+# (12 GB by 2026-12-11) and the v0.9.14 run could not upload its builds.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version of a test build, e.g. 0.9.15+dev1 (empty: 0.0.<run>)"
+        required: false
+        default: ""
+      windows_only:
+        description: "Build only the Windows installer (no Linux, no feed)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        shell: bash
+        env:
+          WANTED: ${{ github.event.inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          elif [[ "$WANTED" =~ ^[0-9]+(\.[0-9]+)*(\+dev[0-9]+)?$ ]]; then
+            echo "version=$WANTED" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      DICTATE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: dictatenet/go.mod
+          cache-dependency-path: dictatenet/go.sum
+      - name: dictate-net helper
+        shell: bash
+        working-directory: dictatenet
+        run: CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ../bin/dictate-net.exe ./cmd/dictate-net
+      - name: Python packages
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r server/requirements-server.txt pyinstaller
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+      - name: Build bundle and installers
+        shell: pwsh
+        run: ./packaging/windows/build.ps1 -Version $env:DICTATE_VERSION -WithTest -Python (Get-Command python).Source
+      - name: Selftest of the bundle (downloads the Parakeet model)
+        shell: bash
+        run: packaging/dist/Dictate/Dictate.exe --selftest
+      - name: Install, selftest, uninstall (test variant)
+        shell: pwsh
+        run: >
+          ./packaging/windows/test-installer.ps1
+          -Setup "packaging/dist/Dictate-Test-Setup-$env:DICTATE_VERSION.exe"
+          -Scratch "$env:RUNNER_TEMP\dictate-test"
+          -ModelDir "$env:LOCALAPPDATA\Dictate\models\parakeet-primeline-onnx"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: packaging/dist/Dictate-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  linux:
+    needs: version
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.windows_only) }}
+    runs-on: ubuntu-latest
+    env:
+      DICTATE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .deb and AppImage in ubuntu:22.04
+        run: |
+          mkdir -p packaging/dist/linux
+          docker run --rm -e DICTATE_VERSION -v "$PWD:/src:ro" -v "$PWD/packaging/dist/linux:/out" ubuntu:22.04 \
+            bash -c "sed 's/\r$//' /src/packaging/linux/build-deb.sh > /tmp/b.sh && bash /tmp/b.sh /src /out --appimage"
+          ls -la packaging/dist/linux
+      - name: Install into ubuntu:24.04 and run the selftest
+        run: |
+          docker run --rm -v "$PWD/packaging/dist/linux:/dist:ro" -v "$PWD/packaging/linux:/pkg:ro" ubuntu:24.04 \
+            bash -c "sed 's/\r$//' /pkg/test-deb.sh > /tmp/t.sh && bash /tmp/t.sh /dist/dictate_${DICTATE_VERSION}_amd64.deb /dist/Dictate-${DICTATE_VERSION}-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            packaging/dist/linux/*.deb
+            packaging/dist/linux/*.AppImage
+          if-no-files-found: error
+          retention-days: 3
+
+  feed:
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    env:
+      DICTATE_VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: feed
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: feed
+      - name: latest.json and SHA256SUMS
+        working-directory: feed
+        run: |
+          V="$DICTATE_VERSION"
+          EXE="Dictate-Setup-$V.exe"; DEB="dictate_${V}_amd64.deb"; IMG="Dictate-$V-x86_64.AppImage"
+          ls -l "$EXE" "$DEB" "$IMG"
+          jq -n --arg v "$V" --arg w "$EXE" --arg d "$DEB" --arg a "$IMG" \
+            '{version: $v, notes: ("Dictate " + $v), files: {windows: $w, deb: $d, appimage: $a}}' > latest.json
+          sha256sum "$EXE" "$DEB" "$IMG" > SHA256SUMS
+          cat latest.json SHA256SUMS
+      - name: Sign SHA256SUMS
+        working-directory: feed
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then echo "::error::secret UPDATE_SIGNING_KEY is not set"; exit 1; fi
+          umask 077
+          KEY=$(mktemp)
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
+          openssl pkeyutl -sign -inkey "$KEY" -rawin -in SHA256SUMS -out SHA256SUMS.sig
+          chmod 644 SHA256SUMS.sig
+      - name: Check the feed with the .deb helper and its built-in public key
+        run: DICTATE_UPDATE_VERIFY_ONLY=1 sh packaging/linux/dictate-update feed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feed
+          path: |
+            feed/latest.json
+            feed/SHA256SUMS
+            feed/SHA256SUMS.sig
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [version, windows, linux, feed]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        run: cd artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -1,6 +1,10 @@
 from types import SimpleNamespace
 
-from evdev import ecodes
+import pytest
+
+pytest.importorskip("grp", reason="the evdev listener is Linux only")
+
+from evdev import ecodes  # noqa: E402
 from pynput import keyboard
 
 import core
